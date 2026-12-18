@@ -102,8 +102,17 @@ GO_DIR="$REPO_DIR/dashboard/bin/go"
 cd "$GO_DIR"
 rm -f bpftune-collector-go bpftune-collector-go-*
 
+# v0.9.137: derive the dashboard version from the compiled-in
+# collectorVersion (single source of truth). The build used to pass a
+# hardcoded build-time version override (a frozen old value), so EVERY
+# binary labelled its dashboard version with that stale number regardless
+# of the actual release — the reason the dashboard showed a stale version
+# while -version printed the right one.
+DASH_VER=$(sed -n 's/^const collectorVersion = "v\(.*\)"/\1/p' "$GO_DIR/constants.go")
+[ -n "$DASH_VER" ] || fail "could not parse collectorVersion from $GO_DIR/constants.go"
+
 CGO_ENABLED=0 go build \
-    -ldflags "-s -w -X main.dashVersionStr=0.9.5" \
+    -ldflags "-s -w -X main.dashVersionStr=${DASH_VER}" \
     -o "bpftune-collector-go-${ARCH}" \
     .
 

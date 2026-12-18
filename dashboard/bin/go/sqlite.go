@@ -162,9 +162,8 @@ func initSQLite() {
 		db.Exec("PRAGMA wal_autocheckpoint=200")   // ~800KB
 
 		// v0.9.104: cap Go heap pressure so SQLite allocations don\'t
-		// trigger stop-the-world GC. Keep this equal to watchdogGOGC so it
-		// never fights the value main.go sets (a mismatch here previously
-		// masked the GC tuning; see main.go's GOGC/GOMEMLIMIT note).
+		// trigger stop-the-world GC. Defensive in case main.go ordering
+		// changes; main.go already sets GOMEMLIMIT=200MiB + GOGC=30.
 		debug.SetGCPercent(watchdogGOGC)
 
 		_, err = db.Exec(`CREATE TABLE IF NOT EXISTS buckets (
@@ -301,14 +300,30 @@ func migrateCSVToSQLite(csvPath string) {
 
 		// Commit in batches of 10000 to avoid holding the transaction too long
 		if rowCount%10000 == 0 {
-			stmt.Close()
-			tx.Commit()
-			tx, _ = sqliteDB.Begin()
-			stmt, _ = tx.Prepare(`INSERT INTO buckets
+			// v0.9.137: check each error. Previously Begin/Prepare errors were
+			// ignored, so a transient failure left stmt nil and the next
+			// stmt.Exec panicked, crashing startup mid-migration.
+			if err := stmt.Close(); err != nil {
+				fmt.Fprintf(os.Stderr, "sqlite: migration: stmt close failed: %v\n", err)
+			}
+			if err := tx.Commit(); err != nil {
+				fmt.Fprintf(os.Stderr, "sqlite: migration: batch commit failed: %v\n", err)
+				return
+			}
+			tx, err = sqliteDB.Begin()
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "sqlite: migration: begin failed: %v\n", err)
+				return
+			}
+			stmt, err = tx.Prepare(`INSERT INTO buckets
 				(ts, bucket_id, instances, min_rtt, ref_rate, best_i, best_alg,
 				 rate_best_i, rate_best_v, mv, re, ss, bs, ns,
 				 tcp_rmem_min, tcp_rmem_def, tcp_rmem_max)
 				VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+			if err != nil {
+				fmt.Fprintf(os.Stderr, "sqlite: migration: prepare failed: %v\n", err)
+				return
+			}
 		}
 	}
 

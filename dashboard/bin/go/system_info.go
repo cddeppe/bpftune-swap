@@ -78,7 +78,24 @@ var dashVersionStr = ""
 // collect cycle (every 30s). The value only changes on redeploy. Now we
 // check the cache FIRST and only fork git if the cache is cold/empty.
 func dashVersion() string {
-	// 1. If set at build time (ldflags), use that
+	// v0.9.137: report the compiled-in collectorVersion FIRST. This is the
+	// exact string -version prints and update-dashboard.sh greps, so it is
+	// bumped on every release and always matches the running binary.
+	//
+	// Why this had to come first: the dashboard reported "0.9.5" no matter
+	// which collector was installed. The release builder injected a
+	// HARDCODED `-ldflags "-X main.dashVersionStr=0.9.5"` (see
+	// scripts/build-and-stage.sh), and the old code returned that override
+	// before anything else. Verified against the shipped v0.9.136 asset: it
+	// prints `-version v0.9.136` yet still carried the string "0.9.5". The
+	// git fallback below is unreliable too (the on-host checkout is a
+	// shallow branch clone that never fetches tags). collectorVersion is
+	// authoritative, so use it first.
+	if collectorVersion != "" {
+		return strings.TrimPrefix(collectorVersion, "v")
+	}
+	// 1. Build-time ldflags override (main.dashVersionStr), if collectorVersion
+	// is somehow empty.
 	if dashVersionStr != "" {
 		return strings.TrimPrefix(dashVersionStr, "v")
 	}

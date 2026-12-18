@@ -19,19 +19,10 @@ package main
 //     bytes instead of marshaling the full document per client
 //   - serveStatic caches gzip output per (path, mtime) — was re-gzipping
 //     the 205KB chart.umd.min.js on every request
-//   - --mem-limit-mib flag sets the Go soft memory limit AFTER
-//     startWatchdog(), so the scavenger returns pages proactively
-//     (MADV_FREE keeps freed pages in RSS otherwise).
-//
-// v0.9.136: the --mem-limit-mib default is raised from 128 to
-// watchdogHeapLimit (200MiB) and GOGC is unified on watchdogGOGC (30)
-// everywhere. The old 128MiB limit was BELOW the GOGC-derived heap goal
-// (~182MB at GOGC=30, ~210MB at GOGC=50), so the soft limit could never
-// be met and the runtime ran limit-driven GC back-to-back forever, pegging
-// a core in runtime.scanobject — the "100% CPU and stays there" bug. This
-// is also why v0.9.135 did not fix the burn: main.go overwrote its
-// watchdogGOGC=30 with SetGCPercent(50) + the 128MiB limit. See the flag
-// comment near memLimitFlag below.
+//   - --mem-limit-mib flag (default = watchdogHeapLimit, 200MiB) sets the
+//     Go soft memory limit so the scavenger returns pages proactively
+//     (MADV_FREE keeps freed pages in RSS otherwise). Must stay above the
+//     GOGC heap goal or the runtime GCs continuously.
 
 import (
 	"compress/gzip"
@@ -135,104 +126,6 @@ func computeKeyHashes(doc map[string]interface{}, fullHash bool) map[string]stri
 		hashes[k] = fmt.Sprintf("%x", sum)
 	}
 	return hashes
-}
-
-// ============================================================================
-// SSE delta encoding
-// ============================================================================
-
-func (c *Collector) notifySSE() {
-	c.mu.RLock()
-	current := c.current
-	prevHashes := c.keyHashes
-	c.mu.RUnlock()
-
-	// v0.9.9: SSE delta encoding — only send keys whose MD5 hash changed
-	// since the last cycle. Most cycles only generated_ts, bucket_live,
-	// and maybe recent_swaps change. Cuts SSE payload by ~80%.
-	//
-	// The first cycle after startup (prevHashes == nil) sends the full
-	// document. Subsequent cycles send only the delta.
-	//
-	// v0.9.83: hash slow-changing keys only every 4th cycle (every 2 min)
-	// to reduce json.Marshal + MD5 overhead. On non-full cycles, reuse
-	// the previous hash for slow-changing keys so their delta detection
-	// still works (they'll just be delayed by up to 2 min).
-	fullHash := (cycleCount % 4) == 0
-	newHashes := computeKeyHashes(current, fullHash)
-
-	// v0.9.83: on non-full cycles, carry forward the previous hash for
-	// slow-changing keys that weren't recomputed this cycle.
-	if !fullHash && len(prevHashes) > 0 {
-		for k := range slowChangingKeys {
-			if _, ok := newHashes[k]; !ok {
-				if prev, ok := prevHashes[k]; ok {
-					newHashes[k] = prev
-				}
-			}
-		}
-	}
-
-	if len(prevHashes) == 0 {
-		// Full document — first push or after reset
-		msg := map[string]interface{}{"__t": "f", "v": current}
-		data, _ := json.Marshal(msg)
-		c.mu.Lock()
-		for client := range c.sseClients {
-			select {
-			case client <- data:
-			default:
-			}
-		}
-		c.keyHashes = newHashes
-		c.mu.Unlock()
-		return
-	}
-
-	// Delta — only changed keys
-	// JS protocol: {"__t":"d", "c":{changed keys}, "r":[removed keys]}
-	delta := map[string]interface{}{}
-	var removed []string
-	for k, v := range current {
-		hash, ok := newHashes[k]
-		if !ok {
-			continue
-		}
-		prev, existed := prevHashes[k]
-		if !existed || prev != hash {
-			delta[k] = v
-		}
-	}
-	// Detect removed keys (in prevHashes but not in current)
-	for k := range prevHashes {
-		if _, exists := current[k]; !exists {
-			removed = append(removed, k)
-		}
-	}
-
-	// Store new hashes for next cycle regardless of whether we sent anything
-	c.mu.Lock()
-	c.keyHashes = newHashes
-	c.mu.Unlock()
-
-	if len(delta) == 0 && len(removed) == 0 {
-		return // nothing changed
-	}
-
-	msg := map[string]interface{}{"__t": "d", "c": delta}
-	if len(removed) > 0 {
-		msg["r"] = removed
-	}
-	data, _ := json.Marshal(msg)
-
-	c.mu.Lock()
-	for client := range c.sseClients {
-		select {
-		case client <- data:
-		default:
-		}
-	}
-	c.mu.Unlock()
 }
 
 // ============================================================================
@@ -450,6 +343,10 @@ func (c *Collector) handleSSE(w http.ResponseWriter, r *http.Request) {
 	heartbeat := time.NewTicker(5 * time.Minute)
 	defer heartbeat.Stop()
 	// v0.7.5m: keep a 25s keepalive comment to prevent proxy idle timeout.
+	// v0.9.136: a reused ticker (was time.After inside the select loop,
+	// which allocated a fresh timer on every loop iteration).
+	keepalive := time.NewTicker(25 * time.Second)
+	defer keepalive.Stop()
 	for {
 		select {
 		case <-r.Context().Done():
@@ -463,7 +360,7 @@ func (c *Collector) handleSSE(w http.ResponseWriter, r *http.Request) {
 			data := fullMessageFromDisk()
 			fmt.Fprintf(w, "data: %s\n\n", data)
 			flusher.Flush()
-		case <-time.After(25 * time.Second):
+		case <-keepalive.C:
 			fmt.Fprintf(w, ": keepalive\n\n")
 			flusher.Flush()
 		}
@@ -758,18 +655,15 @@ func main() {
 	// For servers with more buckets, use 60 (30min) to save memory.
 	ringCapFlag := flag.Int("ring-cap", 120, "ring buffer entries per bucket (120=1h, 60=30min, 240=2h)")
 	collectorModeFlag := flag.String("collector-mode", "normal", "collector mode: lean|normal|debug|normal-light")
-	// v0.9.109: Go soft memory limit (GOMEMLIMIT). Default now matches the
-	// watchdog's watchdogHeapLimit (200MiB) instead of the old 128MiB.
+	// v0.9.137: Go soft memory limit (GOMEMLIMIT). Default is the
+	// watchdog's watchdogHeapLimit (200MiB), not the old 128MiB.
 	//
-	// ROOT CAUSE of the "collector climbs to 100% CPU and stays there" bug:
-	// the live heap is ~140MB. A soft limit BELOW the GOGC-derived heap goal
-	// makes the limit unreachable, so the runtime runs GC back-to-back
-	// forever (runtime.scanobject pegging a core) and never recovers.
-	// With GOGC=30 the goal is ~1.3x live (~182MB): a 128MiB limit can never
-	// be met (thrash); 200MiB clears it. This is why v0.9.135 did not fix the
-	// burn — its watchdogGOGC=30 annotation was overwritten below by
-	// SetGCPercent(50) + this 128MiB limit. Do NOT lower this default below
-	// watchdogHeapLimit, and keep GOGC at watchdogGOGC.
+	// ROOT-CAUSE FIX for "collector climbs to 100% CPU and stays there":
+	// live heap is ~140MB; at GOGC=30 the GC heap goal is ~1.3x live
+	// (~182MB). A soft limit BELOW that goal can never be satisfied, so
+	// the runtime runs GC back-to-back forever (runtime.scanobject pegs a
+	// core). 200MiB clears the goal; 128MiB never could. Do NOT lower this
+	// below watchdogHeapLimit, and keep GOGC at watchdogGOGC.
 	memLimitFlag := flag.Int("mem-limit-mib", watchdogHeapLimit, "Go soft memory limit in MiB (GOMEMLIMIT); must exceed the GOGC heap goal (~1.3x live heap at GOGC=30)")
 	// v0.9.128: -version so update-dashboard.sh --check can report the
 	// installed collector version (it greps 'v<digits>.<digits>' from
@@ -831,19 +725,18 @@ func main() {
 	// v0.9.34: set CPU priority and GC tuning from inside the binary.
 	// This ensures it works on all hosts without service file changes.
 	// Nice=10: lower CPU priority so xray/ctrld/SSH always preempt us.
-	// GOGC kept at watchdogGOGC (30) — see below.
+	// v0.9.137: keep GOGC at the watchdog's watchdogGOGC (30). Setting 50
+	// here while the soft limit was 128MiB made the GOGC heap goal
+	// (~210MB) unreachable, so the runtime GC'd continuously and pinned a
+	// core (the "100% CPU and stays there" bug). Do not raise this without
+	// raising --mem-limit-mib to match.
 	syscall.Setpriority(syscall.PRIO_PROCESS, 0, 10)
 	os.Setenv("GOGC", fmt.Sprintf("%d", watchdogGOGC))
 	startWatchdog() // v0.9.102: self-kill safety switch
-	// Keep GOGC at the watchdog's watchdogGOGC (30). v0.9.109–v0.9.134 set
-	// 50 here, and the 128MiB limit below then made the GOGC heap goal
-	// (~210MB at GOGC=50) unreachable -> limit-driven continuous GC pegging
-	// a core (the "100% CPU and stays there" bug). This line silently
-	// overwrote v0.9.135's watchdogGOGC=30 fix, which is why 135 did not
-	// help. Do not raise this without raising --mem-limit-mib to match.
 	debug.SetGCPercent(watchdogGOGC)
-	// v0.9.109: soft memory limit — defaults to the watchdog's
-	// watchdogHeapLimit (200MiB); see the flag comment above.
+	// v0.9.137: soft memory limit defaults to watchdogHeapLimit (200MiB),
+	// above the GOGC heap goal. The watchdog's RSS/CPU kill-switch is
+	// unchanged.
 	debug.SetMemoryLimit(int64(*memLimitFlag) * 1024 * 1024)
 	fmt.Fprintf(os.Stderr, "collector: CPU priority=nice(10) GOGC=%d GOMEMLIMIT=%dMiB\n", watchdogGOGC, *memLimitFlag)
 
