@@ -176,8 +176,8 @@ func (c *Collector) collect() {
         }
         enrichSwapsForCSV(allSwaps, allMets, allSrates, cdest)
         if doCSV {
-                writeSwapsCSV(allSwaps, now)
-                writeSrateCSVFromParsed(allSrates, now)
+                writeSwapsCSV(allSwaps, now, pl.TailWindowMin())
+                writeSrateCSVFromParsed(allSrates, now, pl.TailWindowMin())
                 if len(pl.MidsampRows) > 0 {
                         midsampEvents := make([]midsampEvent, 0, len(pl.MidsampRows))
                         for _, mr := range pl.MidsampRows {
@@ -203,7 +203,7 @@ func (c *Collector) collect() {
                                         Cookie: mr.Cookie,
                                 })
                         }
-                        writeMidsampCSV(midsampEvents, now)
+                        writeMidsampCSV(midsampEvents, now, pl.TailWindowMin())
                 }
 
                 // v0.9.5: write proofs.csv for the recent-proofs panel fallback
@@ -212,7 +212,7 @@ func (c *Collector) collect() {
                 if pl != nil {
                         logProofs = pl.GetProofRows(cdest)
                 }
-                writeProofsCSVFromInterface(logProofs, now)
+                writeProofsCSVFromInterface(logProofs, now, pl.TailWindowMin())
         }
 
         // v0.9.7: one-time backfill from log tail on first collect cycle.

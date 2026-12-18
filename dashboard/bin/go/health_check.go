@@ -90,14 +90,31 @@ func ensureSystemHealth() {
 	fmt.Fprintf(os.Stderr, "collector: system health checks complete\n")
 }
 
-// ensureTraceBufferSize increases the trace_pipe ring buffer.
-// The BPF tuner writes swap/proof/met events to the trace_pipe.
-// With the default ~1.4MB buffer, high-traffic hosts lose events
-// (seen as "CPU:0 [LOST 31486 EVENTS]" in trace output).
-// We set it to 256MB which is enough for even the busiest hosts.
+// ensureTraceBufferSize keeps the trace_pipe ring buffer large enough to
+// avoid event loss WITHOUT eating the host's RAM.
+//
+// v0.9.104-134 behavior: forced 256MB. On the fleet (512MB-2GB VPS) that
+// is 12.5-50% of total RAM committed to a ring buffer - the single
+// largest avoidable memory cost in the stack, and it contributes to
+// watchdog RSS pressure / OOM risk.
+//
+// v0.9.135-lean: ceiling of 16MB (stops event loss for met/srate/swap
+// traffic at observed fleet volume) - we never raise above the ceiling,
+// and we LOWER one above it (the 5-minute re-sync loop undoes any 256MB
+// an older collector set). Override: BPFTUNE_TRACE_BUF_KB=<kb> pins an
+// explicit size (0 = do not manage).
 func ensureTraceBufferSize() {
-	const targetSize = 256 * 1024 // 256MB in KB
 	const bufferSizePath = "/sys/kernel/debug/tracing/buffer_size_kb"
+
+	targetSize := 16 * 1024 // 16MB in KB — v0.9.135-lean
+	if v := os.Getenv("BPFTUNE_TRACE_BUF_KB"); v != "" {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil {
+			if n == 0 {
+				return // explicit "do not manage"
+			}
+			targetSize = n
+		}
+	}
 
 	// Read current size
 	current, err := os.ReadFile(bufferSizePath)
@@ -108,12 +125,21 @@ func ensureTraceBufferSize() {
 	}
 	currentSize, _ := strconv.Atoi(strings.TrimSpace(string(current)))
 
-	if currentSize >= targetSize {
-		fmt.Fprintf(os.Stderr, "  trace buffer: already %dKB (OK)\n", currentSize)
+	if currentSize == targetSize {
+		return
+	}
+	if currentSize > targetSize {
+		// v0.9.135-lean: reclaim a 256MB-era setting — the fleet's RAM is
+		// worth more than a 16x-oversized printk ring.
+		if err := os.WriteFile(bufferSizePath, []byte(fmt.Sprintf("%d", targetSize)), 0644); err != nil {
+			fmt.Fprintf(os.Stderr, "  trace buffer: could not reclaim %dKB → %dKB: %v (non-fatal)\n", currentSize, targetSize, err)
+			return
+		}
+		fmt.Fprintf(os.Stderr, "  trace buffer: reclaimed %dKB → %dKB (v0.9.135-lean; was 256MB-era setting)\n", currentSize, targetSize)
 		return
 	}
 
-	// Write new size
+	// Raise only up to the ceiling.
 	err = os.WriteFile(bufferSizePath, []byte(fmt.Sprintf("%d", targetSize)), 0644)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "  trace buffer: could not increase to %dKB: %v (non-fatal)\n", targetSize, err)

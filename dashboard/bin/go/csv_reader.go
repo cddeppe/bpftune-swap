@@ -347,11 +347,9 @@ type binAcc struct {
 
 func streamCSVToSeries(bucketIDs []string) map[string]map[string]map[string]interface{} {
 	// Determine which ranges to stream (only slow ranges — skip 1h and 24h)
-	type rngCfg struct {
-		span  int64 // 0 = unlimited
-		width int64
-	}
-	slowRanges := map[string]rngCfg{}
+	// v0.9.135-lean: shared named type so render_incremental.go can evict
+	// stale bins with the same configuration.
+	slowRanges := map[string]slowRangeCfg{}
 	for rngName, rc := range ranges {
 		if isFastRange(rngName) {
 			continue
@@ -365,7 +363,7 @@ func streamCSVToSeries(bucketIDs []string) map[string]map[string]map[string]inte
 		if span > 0 {
 			span64 = int64(span)
 		}
-		slowRanges[rngName] = rngCfg{span64, int64(width)}
+		slowRanges[rngName] = slowRangeCfg{span64, int64(width)}
 	}
 
 	if len(slowRanges) == 0 || len(bucketIDs) == 0 {
@@ -388,7 +386,7 @@ func streamCSVToSeries(bucketIDs []string) map[string]map[string]map[string]inte
 		}
 	}
 
-	now := time.Now().Unix()
+	now := slowRenderNow()
 
 	f, err := os.Open(bucketsCSVPath)
 	if err != nil {
@@ -396,6 +394,45 @@ func streamCSVToSeries(bucketIDs []string) map[string]map[string]map[string]inte
 		return nil
 	}
 	defer f.Close()
+
+	fi, fiErr := f.Stat()
+
+	// v0.9.135-lean: incremental seeding — when the CSV only APPENDED since
+	// the last successful render, reuse the checkpointed bins and resume
+	// from the checkpoint offset instead of re-streaming the full history
+	// (10-30s CPU -> milliseconds). See render_incremental.go.
+	resumeOffset := int64(0)
+	seeded := false
+	if fiErr == nil {
+		if off, seed, ok := slowRenderSeedOffset(fi.Size(), fi.ModTime().UnixNano()); ok {
+			for bid, rngBins := range seed {
+				if !bucketSet[bid] {
+					continue
+				}
+				for rngName, binMap := range rngBins {
+					if _, want := slowRanges[rngName]; !want {
+						continue
+					}
+					if bins[bid][rngName] == nil {
+						bins[bid][rngName] = binMap
+					} else {
+						for bi, b := range binMap {
+							bins[bid][rngName][bi] = b
+						}
+					}
+				}
+			}
+			evictStaleBinsTyped(bins, slowRanges, now)
+			resumeOffset = off
+			seeded = true
+			slowRenderStats.Incremental++
+			slowRenderStats.LastMode = "incremental"
+		}
+	}
+	if !seeded {
+		slowRenderStats.FullRuns++
+		slowRenderStats.LastMode = "full"
+	}
 
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 1024*1024), 1024*1024)
@@ -412,6 +449,13 @@ func streamCSVToSeries(bucketIDs []string) map[string]map[string]map[string]inte
 
 	// Scan data lines — accumulate running sums per bin
 	rowCount := 0
+	if seeded && resumeOffset > 0 {
+		// v0.9.135-lean: skip the checkpointed prefix (append-only file).
+		if _, serr := f.Seek(resumeOffset, 0); serr == nil {
+			scanner = bufio.NewScanner(f)
+			scanner.Buffer(make([]byte, 1024*1024), 1024*1024)
+		}
+	}
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
@@ -522,6 +566,12 @@ func streamCSVToSeries(bucketIDs []string) map[string]map[string]map[string]inte
 
 	os.Stderr.WriteString("streamCSVToSeries: processed " + strconv.Itoa(rowCount) +
 		" rows for " + strconv.Itoa(len(bucketIDs)) + " buckets\n")
+
+	// v0.9.135-lean: checkpoint the accumulated bins for the next
+	// incremental render (rotation forces a full pass next time).
+	if fiErr == nil && scanner.Err() == nil {
+		slowRenderSave(fi.Size(), fi.ModTime().UnixNano(), bins)
+	}
 
 	return result
 }

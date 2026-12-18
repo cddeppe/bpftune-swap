@@ -195,7 +195,7 @@ func TestV0_9_131_MidsampOneRowPerEvent(t *testing.T) {
                         Srate:  int64(1500000 + i),
                 })
         }
-        writeMidsampCSV(evs, now)
+        writeMidsampCSV(evs, now, 0)
 
         data, err := os.ReadFile(midsampCSVPath)
         if err != nil {
@@ -224,7 +224,7 @@ func TestV0_9_131_MidsampOneRowPerEvent(t *testing.T) {
         for i := range bad {
                 bad[i] = midsampEvent{Ts: float64(now), Cookie: 0, Rport: "8443", Alg: -1, Thr: 1, Srate: int64(i)}
         }
-        writeMidsampCSV(bad, now)
+        writeMidsampCSV(bad, now, 0)
         data2, _ := os.ReadFile(midsampCSVPath)
         rows := strings.Split(strings.TrimSpace(string(data2)), "\n")
         if len(rows) != 9 { // 8 previous + 1 (only the first fake-identity row)

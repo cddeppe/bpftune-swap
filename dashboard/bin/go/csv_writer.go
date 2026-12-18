@@ -78,6 +78,54 @@ var (
 	dedupMu           sync.Mutex
 )
 
+// ============================================================================
+// v0.9.135: windowed dedup prune — fixes the delete/re-insert churn bug
+// present since v0.9.96.
+//
+// BUG (measured on the A/B benchmark): the old prune deleted keys with
+// kts < newestEvent.Ts - 3600. On any host whose uptime exceeds 1h and
+// whose log tail spans >1h of events, that threshold sits ABOVE the tail
+// window's oldest events. Every 30s collect cycle: still-in-window events
+// get deleted from the dedup map -> re-encountered on the next parse ->
+// re-inserted (writing a DUPLICATE row to the CSV) -> each insert re-scans
+// the whole map with ParseFloat per key. Cost per cycle grows linearly
+// with the tail span (quadratic over time), and the CSVs bloat with
+// duplicate rows forever — which also makes every later CSV read slower.
+// On a 1-vCPU VPS this alone saturates the core.
+//
+// FIX: a key can only be re-encountered while its event is still inside
+// the log-tail window. So we only ever delete keys BELOW the window floor
+// (TailWindowMin - 60s margin), plus keys from a previous boot (ktime >
+// uptime + 300s, which the parse-time boot filter already drops). The
+// prune also runs ONCE per write call instead of once per inserted event.
+// ============================================================================
+
+// dedupDeleteKeyStr decides whether a "cookie:ts"-keyed dedup entry can
+// never be re-encountered and may be deleted. windowMinTs is the current
+// log-tail window floor (0 = unknown/empty; keep everything).
+func dedupDeleteKeyStr(k string, windowMinTs, bootUptime float64) bool {
+	idx := strings.Index(k, ":")
+	if idx < 0 {
+		return false
+	}
+	kts, err := strconv.ParseFloat(k[idx+1:], 64)
+	if err != nil {
+		return false
+	}
+	return dedupDeleteTs(kts, windowMinTs, bootUptime)
+}
+
+// dedupDeleteTs is the same decision for a plain float64 key (proofs).
+func dedupDeleteTs(kts, windowMinTs, bootUptime float64) bool {
+	if windowMinTs > 0 && kts < windowMinTs-60 {
+		return true // scrolled out of the tail window
+	}
+	if bootUptime > 0 && kts > bootUptime+300 {
+		return true // previous boot — parse-time filter drops these lines
+	}
+	return false
+}
+
 // COL-001 fix: writeCSVHeaderIfEmpty checks if CSV file is empty
 // and writes the header row if so. Prevents first data row from
 // being treated as header by csv.DictReader (loses all per-alg cols).
@@ -232,7 +280,7 @@ func buildBucketCSVRow(h hostEntry, now int64, rmemMin, rmemDef, rmemMax int) st
 // writeSwapsCSV — one row per NEW swap event (deduplicated)
 // ============================================================================
 
-func writeSwapsCSV(swaps []swapRow, now int64) {
+func writeSwapsCSV(swaps []swapRow, now int64, windowMinTs float64) {
 	dedupMu.Lock()
 	defer dedupMu.Unlock()
 
@@ -255,19 +303,6 @@ func writeSwapsCSV(swaps []swapRow, now int64) {
 		}
 		writtenSwapsFlat[key] = true
 
-		// Prune entries whose ts part is older than 1 hour, once we
-		// exceed 5000 entries (5× the per-cookie cap of the old form —
-		// 5000 covers ~50 active cookies × 100 events each).
-		if len(writtenSwapsFlat) > 5000 {
-			for k := range writtenSwapsFlat {
-				if idx := strings.Index(k, ":"); idx >= 0 {
-					if kts, err := strconv.ParseFloat(k[idx+1:], 64); err == nil && kts < sw.Ts-3600 {
-						delete(writtenSwapsFlat, k)
-					}
-				}
-			}
-		}
-
 		row := buildSwapCSVRow(sw, now)
 		f.WriteString(row + "\n")
 		// v0.7.6: write truth file entry for resolved swaps.
@@ -276,6 +311,16 @@ func writeSwapsCSV(swaps []swapRow, now int64) {
 		// from the ML training file.
 		if sw.Outcome == "win" || sw.Outcome == "loss" || sw.Outcome == "null" {
 			writeTruthRow(sw.DestResolved, algName(sw.To), sw.Outcome)
+		}
+	}
+	// v0.9.135: ONE windowed prune per call (was: one full-map rescan per
+	// inserted event — quadratic on busy cycles). See dedupDeleteKeyStr.
+	if len(writtenSwapsFlat) > 5000 {
+		boot := getBootUptime()
+		for k := range writtenSwapsFlat {
+			if dedupDeleteKeyStr(k, windowMinTs, boot) {
+				delete(writtenSwapsFlat, k)
+			}
 		}
 	}
 }
@@ -336,7 +381,7 @@ func buildSwapCSVRow(sw swapRow, now int64) string {
 // text.  Eliminates the 3rd log-parse per cycle (was 30% of CPU).
 // ============================================================================
 
-func writeSrateCSVFromParsed(srateByCookie map[int64][]srateEntry, now int64) {
+func writeSrateCSVFromParsed(srateByCookie map[int64][]srateEntry, now int64, windowMinTs float64) {
 	dedupMu.Lock()
 	defer dedupMu.Unlock()
 
@@ -362,16 +407,6 @@ func writeSrateCSVFromParsed(srateByCookie map[int64][]srateEntry, now int64) {
 			}
 			writtenSratesFlat[key] = true
 
-			if len(writtenSratesFlat) > 5000 {
-				for k := range writtenSratesFlat {
-					if idx := strings.Index(k, ":"); idx >= 0 {
-						if kts, err := strconv.ParseFloat(k[idx+1:], 64); err == nil && kts < e.Ts-3600 {
-							delete(writtenSratesFlat, k)
-						}
-					}
-				}
-			}
-
 			alg := algName(e.Alg)
 			parts := []string{
 				strconv.FormatInt(now, 10),
@@ -381,6 +416,15 @@ func writeSrateCSVFromParsed(srateByCookie map[int64][]srateEntry, now int64) {
 				strconv.FormatInt(e.Srate, 10),
 			}
 			f.WriteString(strings.Join(parts, ",") + "\n")
+		}
+	}
+	// v0.9.135: ONE windowed prune per call (see dedupDeleteKeyStr).
+	if len(writtenSratesFlat) > 5000 {
+		boot := getBootUptime()
+		for k := range writtenSratesFlat {
+			if dedupDeleteKeyStr(k, windowMinTs, boot) {
+				delete(writtenSratesFlat, k)
+			}
 		}
 	}
 }
@@ -406,7 +450,7 @@ func readTcpRmem() (min, def, max int) {
 
 // writeProofsCSVFromInterface takes the []interface{} from buildRecentProofRows
 // and writes each to proofs.csv.  Called from collect.go.
-func writeProofsCSVFromInterface(proofs []interface{}, now int64) {
+func writeProofsCSVFromInterface(proofs []interface{}, now int64, windowMinTs float64) {
 	if len(proofs) == 0 {
 		return
 	}
@@ -462,16 +506,6 @@ func writeProofsCSVFromInterface(proofs []interface{}, now int64) {
 		}
 		writtenProofsFlat[ts] = true
 
-		// Prune entries older than 1 hour once we exceed 1000.
-		// (Proofs are ~1/sec at most, so 1000 = ~17 min headroom.)
-		if len(writtenProofsFlat) > 1000 {
-			for k := range writtenProofsFlat {
-				if k < ts-3600 {
-					delete(writtenProofsFlat, k)
-				}
-			}
-		}
-
 		// cookieFake for the CSV column is still int64(ts) — preserves
 		// the on-disk column format exactly (no CSV byte changes).
 		cookieFake := int64(ts)
@@ -486,6 +520,15 @@ func writeProofsCSVFromInterface(proofs []interface{}, now int64) {
 			dest,
 		}
 		f.WriteString(strings.Join(csvRow, ",") + "\n")
+	}
+	// v0.9.135: ONE windowed prune per call (see dedupDeleteTs).
+	if len(writtenProofsFlat) > 1000 {
+		boot := getBootUptime()
+		for k := range writtenProofsFlat {
+			if dedupDeleteTs(k, windowMinTs, boot) {
+				delete(writtenProofsFlat, k)
+			}
+		}
 	}
 }
 

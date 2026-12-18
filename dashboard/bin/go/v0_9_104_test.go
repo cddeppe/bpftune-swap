@@ -190,8 +190,14 @@ func TestV0_9_104_WatchdogConstants(t *testing.T) {
 	if watchdogHeapLimit != 200 {
 		t.Errorf("watchdogHeapLimit = %d, expected 200", watchdogHeapLimit)
 	}
+	// v0.9.135-lean: GOGC stays 30. Initially this series raised it to 50,
+	// but measurement showed the ~140MB live heap at GOGC=50 pushed total
+	// past the 200MiB SetMemoryLimit, triggering limit-driven continuous
+	// GC (60% of CPU in runtime.scanobject) - worse than GOGC=30. The CPU
+	// savings in lean come from the CPU-arm off-switch + systemd CPUQuota,
+	// not from GOGC. See watchdog.go header.
 	if watchdogGOGC != 30 {
-		t.Errorf("watchdogGOGC = %d, expected 30", watchdogGOGC)
+		t.Errorf("watchdogGOGC = %d, expected 30 (v0.9.135-lean)", watchdogGOGC)
 	}
 	if watchdogInterval != 30*time.Second {
 		t.Errorf("watchdogInterval = %v, expected 30s", watchdogInterval)

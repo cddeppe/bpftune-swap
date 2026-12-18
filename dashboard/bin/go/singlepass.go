@@ -65,6 +65,7 @@ type parsedLog struct {
         MidsampRows []midsampRow
         BucketIPs   map[string][]string // masked → []fullIP
         MaxTs       float64              // max bpf_trace_printk timestamp
+        MinTs       float64              // v0.9.135: min ts of events in the tail window (dedup prune floor)
         RttByDest   map[string]float64   // v0.4.104: dest→min RTT (microseconds)
         // v0.9.108: proof fields captured during the main pass so the
         // consumers below don't re-run rxProof per proof line.
@@ -106,6 +107,17 @@ type midsampRow struct {
         Dest  string  // v0.9.32: resolved dest for bucket filtering
         Ts    float64 // v0.9.131: the event's own boot ktime (dedup identity)
         Cookie int64  // v0.9.131: the event's cookie (dedup identity)
+}
+
+// TailWindowMin returns the minimum event ktime in this parse's log-tail
+// window (0 if no in-window events). It is the floor for the dedup-map
+// prune: any dedup key with kts below (TailWindowMin - 60) has scrolled
+// out of the tail and can never be re-encountered, so it is safe to delete.
+// Keys above TailWindowMin are still inside the window and MUST be kept —
+// deleting them re-creates the v0.9.96 churn bug (delete -> re-encounter
+// -> re-insert duplicate CSV row -> full-map rescan, every 30s cycle).
+func (p *parsedLog) TailWindowMin() float64 {
+        return p.MinTs
 }
 
 // parseLogSinglePass does ONE pass over text and extracts everything.
@@ -206,6 +218,12 @@ func parseLogSinglePass(text string) *parsedLog {
                                         }
                                         if ts > pl.MaxTs {
                                                 pl.MaxTs = ts
+                                        }
+                                        // v0.9.135: track the window floor for the
+                                        // dedup prune (see csv_writer.go). Only
+                                        // in-window (this-boot) events count.
+                                        if ts < pl.MinTs || pl.MinTs == 0 {
+                                                pl.MinTs = ts
                                         }
                                 }
                         }

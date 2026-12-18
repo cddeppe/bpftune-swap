@@ -865,7 +865,13 @@ func getMapFD(mapID int) (int, error) {
 func hexArgsToBytes(keyArgs []string) ([]byte, error) {
         buf := make([]byte, len(keyArgs))
         for i, s := range keyArgs {
-                b, err := strconv.ParseUint(s, 0, 8)
+                // v0.9.135-lean bugfix: was ParseUint(s, 0, 8) - base 0 treats
+                // "ff" as an error (-> bpftool fork fallback on EVERY update,
+                // because every v4-mapped key contains ff ff at bytes 10-11)
+                // and "10" as DECIMAL 10, silently corrupting the key. The
+                // args are always "%02x" from keyArgsForExact - parse base 16.
+                s = strings.TrimPrefix(strings.TrimPrefix(s, "0x"), "0X")
+                b, err := strconv.ParseUint(s, 16, 8)
                 if err != nil {
                         return nil, fmt.Errorf("key byte %d parse %q: %w", i, s, err)
                 }
@@ -881,6 +887,10 @@ func hexArgsToBytes(keyArgs []string) ([]byte, error) {
 func mapUpdateBytes(mapID int, keyArgs []string, buf []byte) bool {
         // v0.9.86: try raw syscall first.
         if mapUpdateBytesSyscall(mapID, keyArgs, buf) {
+                // v0.9.135-lean: keep the corpse generation mirror in sync
+                // with the exact bytes just written (single choke point for
+                // streak + picker writebacks). No-op for the live generation.
+                noteCorpseWriteback(mapID, keyArgs, buf)
                 return true
         }
         // Fall back to bpftool fork.
@@ -895,6 +905,8 @@ func mapUpdateBytes(mapID int, keyArgs []string, buf []byte) bool {
                 fmt.Fprintf(os.Stderr, "[writeback] WARN map update failed: %v\n", err)
                 return false
         }
+        // v0.9.135-lean: mirror sync for the bpftool fallback path too.
+        noteCorpseWriteback(mapID, keyArgs, buf)
         return true
 }
 

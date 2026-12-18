@@ -97,7 +97,7 @@ func parseMidsampEvents(text string) []midsampEvent {
 
 // writeMidsampCSV writes midsamp events to midsamp.csv (deduplicated).
 // Called from collect.go each cycle.
-func writeMidsampCSV(events []midsampEvent, now int64) {
+func writeMidsampCSV(events []midsampEvent, now int64, windowMinTs float64) {
 	if len(events) == 0 {
 		return
 	}
@@ -120,16 +120,6 @@ func writeMidsampCSV(events []midsampEvent, now int64) {
 		}
 		writtenMidsampsFlat[key] = true
 
-		if len(writtenMidsampsFlat) > 5000 {
-			for k := range writtenMidsampsFlat {
-				if idx := strings.Index(k, ":"); idx >= 0 {
-					if kts, err := strconv.ParseFloat(k[idx+1:], 64); err == nil && kts < e.Ts-3600 {
-						delete(writtenMidsampsFlat, k)
-					}
-				}
-			}
-		}
-
 		row := []string{
 			strconv.FormatInt(now, 10),
 			strconv.FormatFloat(e.Ts, 'f', 6, 64),
@@ -140,6 +130,16 @@ func writeMidsampCSV(events []midsampEvent, now int64) {
 			strconv.FormatInt(e.Srate, 10),
 		}
 		f.WriteString(strings.Join(row, ",") + "\n")
+	}
+	// v0.9.135: ONE windowed prune per call (see csv_writer.go
+	// dedupDeleteKeyStr — same churn fix as srates/swaps/proofs).
+	if len(writtenMidsampsFlat) > 5000 {
+		boot := getBootUptime()
+		for k := range writtenMidsampsFlat {
+			if dedupDeleteKeyStr(k, windowMinTs, boot) {
+				delete(writtenMidsampsFlat, k)
+			}
+		}
 	}
 }
 
@@ -235,7 +235,7 @@ func backfillMidsampFromLog(text string) {
 	}
 	// v0.9.25: use wall-clock epoch time, NOT boot_ts (BPF ktime).
 	now := time.Now().Unix()
-	writeMidsampCSV(events, now)
+	writeMidsampCSV(events, now, 0)
 	fmt.Fprintf(os.Stderr, "[backfill] midsamp.csv: wrote %d events from log tail\n", len(events))
 }
 
@@ -251,7 +251,7 @@ func backfillProofsFromLog(text string, cdest map[string]cdestEntry) {
 	// as collected_ts in the CSV. This caused the frontend's epoch_ts
 	// age calculation to show "20734d" instead of the correct age.
 	now := time.Now().Unix()
-	writeProofsCSVFromInterface(allProofs, now)
+	writeProofsCSVFromInterface(allProofs, now, 0) // v0.9.135: startup backfill runs once — no window floor needed
 	fmt.Fprintf(os.Stderr, "[backfill] proofs.csv: wrote %d proofs from log tail\n", len(allProofs))
 }
 

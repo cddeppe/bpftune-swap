@@ -36,9 +36,18 @@ const (
         watchdogMaxBreaches     = 2 // RSS strikes (unchanged since v0.9.102)
         watchdogCPUMaxBreaches  = 3 // v0.9.132: was 2 — see file header
         watchdogHeapLimit       = 200
-        watchdogGOGC            = 30
+        watchdogGOGC            = 30 // v0.9.135-lean: kept at 30 — measured: live heap ~140MB; GOGC=50 pushed total past the 200MiB SetMemoryLimit and triggered limit-driven continuous GC (60% of CPU in runtime.scanobject). 30 is correct here.
         watchdogGracePeriod     = 8 * time.Minute // v0.9.132: startup grace (CPU arm only)
 )
+
+// v0.9.135-lean: the CPU arm is OFF by default. Analysis (see audit):
+// each watchdog kill costs MORE CPU than it saves - a restart re-runs the
+// SQLite migration, the synchronous first render, and the +5min
+// renderSlowToDisk full-CSV pass, so a kill loop is a CPU amplifier.
+// Host protection belongs to systemd CPUQuota (see the lean unit files):
+// throttling delays work instead of restarting it. Set
+// BPFTUNE_WATCHDOG_CPU_KILL=1 to restore the v0.9.132 kill arm (A/B).
+var watchdogCPUKillEnabled = os.Getenv("BPFTUNE_WATCHDOG_CPU_KILL") == "1"
 
 // watchdogDecision is the pure kill decision (unit-tested in
 // v0_9_132_perf_test.go). memBreaches / cpuBreaches are the CURRENT
@@ -88,6 +97,12 @@ func startWatchdog() {
                                         // is legitimately the heaviest stretch of our life.
                                         fmt.Fprintf(os.Stderr, "watchdog: CPU %.1f%% > %d%% during startup grace (%v of %v elapsed) — not counting\n",
                                                 cpuPct, watchdogCPULimit, procAge.Round(time.Second), watchdogGracePeriod)
+                                } else if !watchdogCPUKillEnabled {
+                                        // v0.9.135-lean: observe only. systemd CPUQuota protects
+                                        // the host; killing ourselves triggers the restart amplifier.
+                                        fmt.Fprintf(os.Stderr, "watchdog: CPU %.1f%% > %d%% sustained - observed, not killing (v0.9.135-lean; BPFTUNE_WATCHDOG_CPU_KILL=1 to arm)\n",
+                                                cpuPct, watchdogCPULimit)
+                                        cpuBreaches = 0
                                 } else {
                                         cpuBreaches++
                                         fmt.Fprintf(os.Stderr, "watchdog: CPU %.1f%% > %d%% (breach %d/%d)\n",

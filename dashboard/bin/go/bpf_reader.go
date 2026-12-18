@@ -505,7 +505,19 @@ func readBPFMap() ([]hostEntry, error) {
                                         for i := range live {
                                                 liveLabels[live[i].Addr] = true
                                         }
-                                        out = append(out, readCorpseCarriedRaw(mapIDs, liveLabels)...)
+                                        // v0.9.135-lean: serve corpse-carried labels from the
+                                        // generation mirror - identical selection core
+                                        // (selectCorpseCarried unchanged), O(1) per cycle
+                                        // instead of O(generations x keys) key-walks.
+                                        // Freshness invariant preserved: the collector is
+                                        // the only corpse writer and mapUpdateBytes feeds
+                                        // the mirror. Disable with BPFTUNE_CORPSE_MIRROR=0
+                                        // (v0.9.134 raw path, A/B testing).
+                                        if corpseMirrorEnabledNow() {
+                                                out = append(out, readCorpseCarriedMirrored(mapIDs, liveLabels)...)
+                                        } else {
+                                                out = append(out, readCorpseCarriedRaw(mapIDs, liveLabels)...)
+                                        }
                                 }
                                 if collectorMode.CacheBPFMap {
                                         bpfMapCache = out
