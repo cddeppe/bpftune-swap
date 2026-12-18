@@ -190,8 +190,8 @@ func TestV0_9_104_WatchdogConstants(t *testing.T) {
 	if watchdogHeapLimit != 200 {
 		t.Errorf("watchdogHeapLimit = %d, expected 200", watchdogHeapLimit)
 	}
-	if watchdogGOGC != 30 {
-		t.Errorf("watchdogGOGC = %d, expected 30", watchdogGOGC)
+	if watchdogGOGC != 50 {
+		t.Errorf("watchdogGOGC = %d, expected 50", watchdogGOGC)
 	}
 	if watchdogInterval != 30*time.Second {
 		t.Errorf("watchdogInterval = %v, expected 30s", watchdogInterval)

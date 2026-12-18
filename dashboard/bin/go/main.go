@@ -659,12 +659,14 @@ func main() {
 	// watchdog's watchdogHeapLimit (200MiB), not the old 128MiB.
 	//
 	// ROOT-CAUSE FIX for "collector climbs to 100% CPU and stays there":
-	// live heap is ~140MB; at GOGC=30 the GC heap goal is ~1.3x live
-	// (~182MB). A soft limit BELOW that goal can never be satisfied, so
-	// the runtime runs GC back-to-back forever (runtime.scanobject pegs a
-	// core). 200MiB clears the goal; 128MiB never could. Do NOT lower this
-	// below watchdogHeapLimit, and keep GOGC at watchdogGOGC.
-	memLimitFlag := flag.Int("mem-limit-mib", watchdogHeapLimit, "Go soft memory limit in MiB (GOMEMLIMIT); must exceed the GOGC heap goal (~1.3x live heap at GOGC=30)")
+	// live heap is ~140MB. The death spiral happened because the soft
+	// limit (128MiB in v0.9.134) sat BELOW the live heap, so the GC goal
+	// was unsatisfiable and the runtime ran GC back-to-back forever
+	// (runtime.scanobject pegs a core). The 200MiB default clears the live
+	// heap, so a GC can always bring memory back under the limit. GOGC only
+	// sets GC FREQUENCY/CPU (v0.9.138: 50), not whether the spiral occurs.
+	// Do NOT lower this below watchdogHeapLimit.
+	memLimitFlag := flag.Int("mem-limit-mib", watchdogHeapLimit, "Go soft memory limit in MiB (GOMEMLIMIT); must stay above the live heap (~140MB)")
 	// v0.9.128: -version so update-dashboard.sh --check can report the
 	// installed collector version (it greps 'v<digits>.<digits>' from
 	// this output).
@@ -725,18 +727,19 @@ func main() {
 	// v0.9.34: set CPU priority and GC tuning from inside the binary.
 	// This ensures it works on all hosts without service file changes.
 	// Nice=10: lower CPU priority so xray/ctrld/SSH always preempt us.
-	// v0.9.137: keep GOGC at the watchdog's watchdogGOGC (30). Setting 50
-	// here while the soft limit was 128MiB made the GOGC heap goal
-	// (~210MB) unreachable, so the runtime GC'd continuously and pinned a
-	// core (the "100% CPU and stays there" bug). Do not raise this without
-	// raising --mem-limit-mib to match.
+	// v0.9.138: GOGC is driven by watchdogGOGC (50, v0.9.134's value) to
+	// keep steady-state GC CPU low. The old v0.9.134 death spiral was
+	// caused by the soft limit (128MiB) sitting below the live heap, not by
+	// GOGC; that is fixed by the 200MiB limit below, so GOGC can safely be
+	// 50. Setting GOGC here without a soft limit above the live heap would
+	// re-pin a core, so the two must move together.
 	syscall.Setpriority(syscall.PRIO_PROCESS, 0, 10)
 	os.Setenv("GOGC", fmt.Sprintf("%d", watchdogGOGC))
 	startWatchdog() // v0.9.102: self-kill safety switch
 	debug.SetGCPercent(watchdogGOGC)
 	// v0.9.137: soft memory limit defaults to watchdogHeapLimit (200MiB),
-	// above the GOGC heap goal. The watchdog's RSS/CPU kill-switch is
-	// unchanged.
+	// above the live heap so the GC goal is always satisfiable. The
+	// watchdog's RSS/CPU kill-switch is unchanged.
 	debug.SetMemoryLimit(int64(*memLimitFlag) * 1024 * 1024)
 	fmt.Fprintf(os.Stderr, "collector: CPU priority=nice(10) GOGC=%d GOMEMLIMIT=%dMiB\n", watchdogGOGC, *memLimitFlag)
 

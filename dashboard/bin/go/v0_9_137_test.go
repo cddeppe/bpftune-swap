@@ -15,11 +15,13 @@ package main
 //
 // 2. GC TUNING (the "100% CPU and stays there" burn).
 //    main.go used to set GOGC=50 while the Go soft memory limit
-//    (--mem-limit-mib) defaulted to 128MiB. At ~140MB live heap the GOGC=50
-//    heap goal is ~210MB, which a 128MiB soft limit can never satisfy, so
+//    (--mem-limit-mib) defaulted to 128MiB. At ~140MB live heap the soft
+//    limit sat BELOW the live heap, so the GC goal was unsatisfiable and
 //    the runtime ran GC back-to-back forever (runtime.scanobject pegs a
-//    core). Both GOGC and the soft-limit default must agree with the
-//    watchdog constants (watchdogGOGC=30, watchdogHeapLimit=200MiB).
+//    core). The fix is the soft-limit default: watchdogHeapLimit=200MiB,
+//    above the live heap. GOGC governs GC FREQUENCY (CPU) only — v0.9.138
+//    restored it to watchdogGOGC=50. Both values must match the watchdog
+//    constants (watchdogGOGC=50, watchdogHeapLimit=200MiB).
 //
 // These assert behaviour/source SHAPE, not literal version strings, so a
 // future version bump does not break them.
@@ -122,7 +124,7 @@ func TestV0_9_137_MainGoGCMatchesWatchdog(t *testing.T) {
 	}
 
 	// The soft memory limit default must be the watchdog's heap limit
-	// (200MiB), i.e. above the GOGC heap goal — never the old 128MiB.
+	// (200MiB), i.e. above the live heap — never the old 128MiB.
 	if !strings.Contains(s, `flag.Int("mem-limit-mib", watchdogHeapLimit,`) {
 		t.Error("main.go: --mem-limit-mib default must be watchdogHeapLimit (200MiB), not a literal")
 	}
@@ -149,14 +151,23 @@ func TestV0_9_137_SQLiteGoGCMatchesWatchdog(t *testing.T) {
 	}
 }
 
-// The soft limit must be reachable: 1 + GOGC/100 of a ~140MB live heap
-// must stay under watchdogHeapLimit. This is the numeric heart of the bug.
-func TestV0_9_137_HeapGoalReachableUnderLimit(t *testing.T) {
+// The soft limit must stay above the live heap. This is the true
+// spiral-avoidance invariant: if the soft limit (GOMEMLIMIT) sits at or
+// below the live heap, the GC goal is unsatisfiable and the runtime GCs
+// back-to-back forever. GOGC only sets the FREQUENCY (CPU), not whether
+// the spiral occurs: when the GOGC goal exceeds the limit the limit simply
+// binds (fewer, not more, GCs).
+func TestV0_9_137_SoftLimitAboveLiveHeap(t *testing.T) {
 	const liveHeapMiB = 140
-	goal := float64(liveHeapMiB) * (1.0 + float64(watchdogGOGC)/100.0)
-	if goal >= float64(watchdogHeapLimit) {
-		t.Fatalf("GOGC heap goal (%.0fMiB at GOGC=%d, live=%dMiB) >= soft limit (%dMiB) — runtime would GC continuously",
-			goal, watchdogGOGC, liveHeapMiB, watchdogHeapLimit)
+	if float64(liveHeapMiB) >= float64(watchdogHeapLimit) {
+		t.Fatalf("live heap %dMiB >= soft limit %dMiB — runtime would GC continuously",
+			liveHeapMiB, watchdogHeapLimit)
 	}
-	t.Logf("OK heap goal %.0fMiB < soft limit %dMiB (GC does not run back-to-back)", goal, watchdogHeapLimit)
+	goal := float64(liveHeapMiB) * (1.0 + float64(watchdogGOGC)/100.0)
+	if goal < float64(watchdogHeapLimit) {
+		t.Logf("OK heap goal %.0fMiB < soft limit %dMiB (GOGC is the binding trigger)", goal, watchdogHeapLimit)
+	} else {
+		t.Logf("OK live heap %dMiB < soft limit %dMiB; GOGC goal %.0fMiB >= limit so the limit binds (still no spiral)",
+			liveHeapMiB, watchdogHeapLimit, goal)
+	}
 }

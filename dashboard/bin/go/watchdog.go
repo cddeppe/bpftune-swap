@@ -36,7 +36,18 @@ const (
         watchdogMaxBreaches     = 2 // RSS strikes (unchanged since v0.9.102)
         watchdogCPUMaxBreaches  = 3 // v0.9.132: was 2 — see file header
         watchdogHeapLimit       = 200
-        watchdogGOGC            = 30
+        // v0.9.138: restored to 50 (v0.9.134's value). GOGC governs GC
+        // FREQUENCY and therefore steady-state CPU: GOGC=50 triggers GC at
+        // ~1.5x live heap vs GOGC=30's ~1.3x, so it runs ~40% fewer GCs and
+        // uses roughly half the GC CPU in the common (small/medium heap)
+        // regime. The "100% CPU and stays there" death spiral was NOT caused
+        // by GOGC — it was caused by the soft memory limit (watchdogHeapLimit)
+        // sitting BELOW the live heap, making the GC goal unsatisfiable. That
+        // is fixed by the 200MiB limit (> the ~140MB live heap), which holds
+        // regardless of GOGC. Keep watchdogHeapLimit comfortably above the
+        // live heap; do NOT lower it below ~1 + GOGC/100 of the live heap's
+        // ceiling in a way that lets it dip under the live heap.
+        watchdogGOGC            = 50
         watchdogGracePeriod     = 8 * time.Minute // v0.9.132: startup grace (CPU arm only)
 )
 

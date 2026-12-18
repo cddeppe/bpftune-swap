@@ -161,9 +161,9 @@ func initSQLite() {
 		db.Exec("PRAGMA soft_heap_limit=20971520") // 20MB
 		db.Exec("PRAGMA wal_autocheckpoint=200")   // ~800KB
 
-		// v0.9.104: cap Go heap pressure so SQLite allocations don\'t
+		// v0.9.104: cap Go heap pressure so SQLite allocations don't
 		// trigger stop-the-world GC. Defensive in case main.go ordering
-		// changes; main.go already sets GOMEMLIMIT=200MiB + GOGC=30.
+		// changes; main.go already sets GOMEMLIMIT=200MiB + GOGC=50.
 		debug.SetGCPercent(watchdogGOGC)
 
 		_, err = db.Exec(`CREATE TABLE IF NOT EXISTS buckets (
