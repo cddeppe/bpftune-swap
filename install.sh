@@ -471,6 +471,37 @@ EOF
         ok "bpftune-met-trace.service updated + restarted"
     fi
 
+    # --- 3g-b. Lean resource-limit drop-ins + legacy cleanup (v0.9.135) ---
+    # The v0.9.135 dashboard branch ships CPU-bounding systemd drop-ins and
+    # a legacy-cleanup script in dashboard/systemd/lean/. Completes the
+    # CPU-burn fix: bounding service scheduling (CPUQuota) and removing
+    # v0.9.104-era double-processing (python cron renderer + python HTTP
+    # server on 8080). Idempotent; the files' presence in the checkout is
+    # the version gate (dashboard branch since v0.9.135).
+    LEAN_SRC=/root/bpftune/dashboard/systemd/lean
+    if [ -d "$LEAN_SRC" ]; then
+        if [ -f "$LEAN_SRC/bpftune-collector-go.service.d-10-lean.conf" ]; then
+            mkdir -p /etc/systemd/system/bpftune-collector-go.service.d
+            cp "$LEAN_SRC/bpftune-collector-go.service.d-10-lean.conf" \
+               /etc/systemd/system/bpftune-collector-go.service.d/10-lean.conf \
+               || warn "could not install collector drop-in"
+            ok "collector drop-in installed (CPUQuota=30%, RestartSec=15, MemoryMax=320M)"
+        fi
+        if [ -f "$LEAN_SRC/bpftune-met-trace.service.d-10-lean.conf" ]; then
+            mkdir -p /etc/systemd/system/bpftune-met-trace.service.d
+            cp "$LEAN_SRC/bpftune-met-trace.service.d-10-lean.conf" \
+               /etc/systemd/system/bpftune-met-trace.service.d/10-lean.conf \
+               || warn "could not install trace drop-in"
+            ok "trace-service drop-in installed (CPUQuota=10%, Nice=19)"
+        fi
+        if [ -f "$LEAN_SRC/cleanup-legacy.sh" ]; then
+            bash "$LEAN_SRC/cleanup-legacy.sh" || warn "cleanup-legacy.sh reported an issue (continuing)"
+        fi
+        systemctl daemon-reload
+    else
+        warn "no dashboard/systemd/lean/ in checkout (pre-v0.9.135 dashboard branch) - skipping drop-ins"
+    fi
+
     # --- 3h. Remove old render cron (Go collector renders internally) ---
     rm -f /etc/cron.d/bpftune-history 2>/dev/null || true
     ok "removed old render cron (Go collector handles rendering every 5 min)"

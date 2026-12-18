@@ -524,6 +524,38 @@ print(candidates[0][1])
         fi
     fi
 
+    # --- 2d-b. Lean resource-limit drop-ins + legacy cleanup (v0.9.135) ---
+    # The v0.9.135 dashboard branch ships CPU-bounding systemd drop-ins and
+    # a legacy-cleanup script in dashboard/systemd/lean/. The binary swap
+    # above fixes the 100%-CPU root cause; these complete the fix by
+    # bounding service scheduling (CPUQuota) and removing v0.9.104-era
+    # double-processing (python cron renderer + python HTTP server on 8080).
+    # Idempotent; the files' presence in the checkout is the version gate
+    # (they only exist on the dashboard branch since v0.9.135).
+    LEAN_SRC=/root/bpftune/dashboard/systemd/lean
+    if [ -d "$LEAN_SRC" ]; then
+        if [ -f "$LEAN_SRC/bpftune-collector-go.service.d-10-lean.conf" ]; then
+            mkdir -p /etc/systemd/system/bpftune-collector-go.service.d
+            cp "$LEAN_SRC/bpftune-collector-go.service.d-10-lean.conf" \
+               /etc/systemd/system/bpftune-collector-go.service.d/10-lean.conf \
+               || warn "could not install collector drop-in"
+            ok "collector drop-in installed (CPUQuota=30%, RestartSec=15, MemoryMax=320M)"
+        fi
+        if [ -f "$LEAN_SRC/bpftune-met-trace.service.d-10-lean.conf" ]; then
+            mkdir -p /etc/systemd/system/bpftune-met-trace.service.d
+            cp "$LEAN_SRC/bpftune-met-trace.service.d-10-lean.conf" \
+               /etc/systemd/system/bpftune-met-trace.service.d/10-lean.conf \
+               || warn "could not install trace drop-in"
+            ok "trace-service drop-in installed (CPUQuota=10%, Nice=19)"
+        fi
+        if [ -f "$LEAN_SRC/cleanup-legacy.sh" ]; then
+            bash "$LEAN_SRC/cleanup-legacy.sh" || warn "cleanup-legacy.sh reported an issue (continuing)"
+        fi
+        systemctl daemon-reload
+    else
+        warn "no dashboard/systemd/lean/ in checkout (pre-v0.9.135 dashboard branch) - skipping drop-ins"
+    fi
+
     # --- 2e. Restart Go collector ---
     # v0.9.8: strip --collector-mode flag from service file (lean is default)
     SERVICE_FILE="/etc/systemd/system/bpftune-collector-go.service"
