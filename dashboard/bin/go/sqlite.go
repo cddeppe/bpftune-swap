@@ -162,9 +162,10 @@ func initSQLite() {
 		db.Exec("PRAGMA wal_autocheckpoint=200")   // ~800KB
 
 		// v0.9.104: cap Go heap pressure so SQLite allocations don\'t
-		// trigger stop-the-world GC. Defensive in case main.go ordering
-		// changes; main.go already sets GOMEMLIMIT=200MiB + GOGC=50.
-		debug.SetGCPercent(50)
+		// trigger stop-the-world GC. Keep this equal to watchdogGOGC so it
+		// never fights the value main.go sets (a mismatch here previously
+		// masked the GC tuning; see main.go's GOGC/GOMEMLIMIT note).
+		debug.SetGCPercent(watchdogGOGC)
 
 		_, err = db.Exec(`CREATE TABLE IF NOT EXISTS buckets (
 			ts INTEGER NOT NULL,

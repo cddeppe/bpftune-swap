@@ -19,10 +19,19 @@ package main
 //     bytes instead of marshaling the full document per client
 //   - serveStatic caches gzip output per (path, mtime) — was re-gzipping
 //     the 205KB chart.umd.min.js on every request
-//   - --mem-limit-mib flag (default 128) sets the Go soft memory limit
-//     AFTER startWatchdog(), so the scavenger returns pages proactively
-//     (MADV_FREE keeps freed pages in RSS otherwise). Use 200 for
-//     v0.9.104-equivalent behaviour.
+//   - --mem-limit-mib flag sets the Go soft memory limit AFTER
+//     startWatchdog(), so the scavenger returns pages proactively
+//     (MADV_FREE keeps freed pages in RSS otherwise).
+//
+// v0.9.136: the --mem-limit-mib default is raised from 128 to
+// watchdogHeapLimit (200MiB) and GOGC is unified on watchdogGOGC (30)
+// everywhere. The old 128MiB limit was BELOW the GOGC-derived heap goal
+// (~182MB at GOGC=30, ~210MB at GOGC=50), so the soft limit could never
+// be met and the runtime ran limit-driven GC back-to-back forever, pegging
+// a core in runtime.scanobject — the "100% CPU and stays there" bug. This
+// is also why v0.9.135 did not fix the burn: main.go overwrote its
+// watchdogGOGC=30 with SetGCPercent(50) + the 128MiB limit. See the flag
+// comment near memLimitFlag below.
 
 import (
 	"compress/gzip"
@@ -749,12 +758,19 @@ func main() {
 	// For servers with more buckets, use 60 (30min) to save memory.
 	ringCapFlag := flag.Int("ring-cap", 120, "ring buffer entries per bucket (120=1h, 60=30min, 240=2h)")
 	collectorModeFlag := flag.String("collector-mode", "normal", "collector mode: lean|normal|debug|normal-light")
-	// v0.9.109: Go soft memory limit (GOMEMLIMIT). Default 128MiB — with
-	// the v0.9.109 allocation reductions the heap high-water mark fits;
-	// the lower limit makes the scavenger return MADV_FREE pages
-	// proactively instead of letting RSS stick at the high-water mark.
-	// Use --mem-limit-mib 200 for v0.9.104-equivalent tuning.
-	memLimitFlag := flag.Int("mem-limit-mib", 128, "Go soft memory limit in MiB (GOMEMLIMIT); 200 = v0.9.104 behaviour")
+	// v0.9.109: Go soft memory limit (GOMEMLIMIT). Default now matches the
+	// watchdog's watchdogHeapLimit (200MiB) instead of the old 128MiB.
+	//
+	// ROOT CAUSE of the "collector climbs to 100% CPU and stays there" bug:
+	// the live heap is ~140MB. A soft limit BELOW the GOGC-derived heap goal
+	// makes the limit unreachable, so the runtime runs GC back-to-back
+	// forever (runtime.scanobject pegging a core) and never recovers.
+	// With GOGC=30 the goal is ~1.3x live (~182MB): a 128MiB limit can never
+	// be met (thrash); 200MiB clears it. This is why v0.9.135 did not fix the
+	// burn — its watchdogGOGC=30 annotation was overwritten below by
+	// SetGCPercent(50) + this 128MiB limit. Do NOT lower this default below
+	// watchdogHeapLimit, and keep GOGC at watchdogGOGC.
+	memLimitFlag := flag.Int("mem-limit-mib", watchdogHeapLimit, "Go soft memory limit in MiB (GOMEMLIMIT); must exceed the GOGC heap goal (~1.3x live heap at GOGC=30)")
 	// v0.9.128: -version so update-dashboard.sh --check can report the
 	// installed collector version (it greps 'v<digits>.<digits>' from
 	// this output).
@@ -815,16 +831,21 @@ func main() {
 	// v0.9.34: set CPU priority and GC tuning from inside the binary.
 	// This ensures it works on all hosts without service file changes.
 	// Nice=10: lower CPU priority so xray/ctrld/SSH always preempt us.
-	// GOGC=50: more frequent, smaller GC runs (prevents 91% spikes).
+	// GOGC kept at watchdogGOGC (30) — see below.
 	syscall.Setpriority(syscall.PRIO_PROCESS, 0, 10)
-	os.Setenv("GOGC", "50")
+	os.Setenv("GOGC", fmt.Sprintf("%d", watchdogGOGC))
 	startWatchdog() // v0.9.102: self-kill safety switch
-	debug.SetGCPercent(50)
-	// v0.9.109: soft memory limit — overrides the watchdog's 200MiB with
-	// the --mem-limit-mib value (default 128MiB). The watchdog's RSS/CPU
-	// kill-switch behaviour is unchanged.
+	// Keep GOGC at the watchdog's watchdogGOGC (30). v0.9.109–v0.9.134 set
+	// 50 here, and the 128MiB limit below then made the GOGC heap goal
+	// (~210MB at GOGC=50) unreachable -> limit-driven continuous GC pegging
+	// a core (the "100% CPU and stays there" bug). This line silently
+	// overwrote v0.9.135's watchdogGOGC=30 fix, which is why 135 did not
+	// help. Do not raise this without raising --mem-limit-mib to match.
+	debug.SetGCPercent(watchdogGOGC)
+	// v0.9.109: soft memory limit — defaults to the watchdog's
+	// watchdogHeapLimit (200MiB); see the flag comment above.
 	debug.SetMemoryLimit(int64(*memLimitFlag) * 1024 * 1024)
-	fmt.Fprintf(os.Stderr, "collector: CPU priority=nice(10) GOGC=50 GOMEMLIMIT=%dMiB\n", *memLimitFlag)
+	fmt.Fprintf(os.Stderr, "collector: CPU priority=nice(10) GOGC=%d GOMEMLIMIT=%dMiB\n", watchdogGOGC, *memLimitFlag)
 
 	// v0.9.45: Auto-fix trace_pipe ring buffer + sync BPF config on startup.
 	// These are system-level settings that should "just work" without
