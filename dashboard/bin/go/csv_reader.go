@@ -22,6 +22,23 @@ import (
 	"time"
 )
 
+// splitFieldsReuse splits s on sep into dst, reusing dst's backing array
+// across calls so a hot per-line loop allocates no fresh []string. It is
+// byte-identical to strings.Split(s, string(sep)). The returned
+// substrings alias s (no copy) — copy any you retain past the current
+// line.
+func splitFieldsReuse(dst []string, s string, sep byte) []string {
+	dst = dst[:0]
+	start := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == sep {
+			dst = append(dst, s[start:i])
+			start = i + 1
+		}
+	}
+	return append(dst, s[start:])
+}
+
 // ============================================================================
 // readCSVTail — reads only the last N bytes of the CSV (for 24h in fast mode)
 // v0.7.4: reads ~8MB instead of 60MB.  7.5x less memory + CPU.
@@ -81,12 +98,14 @@ func readCSVTail(span int64) map[string][]bucketSnapshot {
 
 	cutoff := time.Now().Unix() - span
 	result := map[string][]bucketSnapshot{}
+	var fieldBuf []string
 	for _, line := range lines {
 		line = strings.TrimSpace(line)
 		if line == "" {
 			continue
 		}
-		cols := strings.Split(line, ",")
+		cols := splitFieldsReuse(fieldBuf, line, ',')
+		fieldBuf = cols
 		if len(cols) < 9 {
 			continue
 		}
@@ -210,12 +229,14 @@ func readBucketCSV(bucketID string, span int64) []bucketSnapshot {
 		cutoff = time.Now().Unix() - span
 	}
 	var snaps []bucketSnapshot
+	var fieldBuf []string
 	for i := 1; i < len(lines); i++ {
 		line := strings.TrimSpace(lines[i])
 		if line == "" {
 			continue
 		}
-		cols := strings.Split(line, ",")
+		cols := splitFieldsReuse(fieldBuf, line, ',')
+		fieldBuf = cols
 		if len(cols) < 9 {
 			continue
 		}
@@ -412,12 +433,14 @@ func streamCSVToSeries(bucketIDs []string) map[string]map[string]map[string]inte
 
 	// Scan data lines — accumulate running sums per bin
 	rowCount := 0
+	var fieldBuf []string
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if line == "" {
 			continue
 		}
-		cols := strings.Split(line, ",")
+		cols := splitFieldsReuse(fieldBuf, line, ',')
+		fieldBuf = cols
 		if len(cols) < 9 {
 			continue
 		}

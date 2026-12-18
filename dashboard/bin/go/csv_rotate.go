@@ -147,16 +147,226 @@ func rotateCSVIfLarge(path string, maxDays int, maxSizeMB int64) {
 // CSV format: collected_ts (col 0), addr (col 1), ... (rest of row)
 // The addr column is used as the grouping key so each bucket gets its
 // own downsampled representation.
+//
+// v0.9.139: VERSION 1 streamed the whole file into an in-memory
+// map[binKey]string (every kept line held as a Go string). On a large
+// buckets.v2.csv that single live set pushed the heap past the 200 MiB
+// soft limit — GC mark work over hundreds of thousands of short-lived
+// strings pinned a core (the "100% CPU and stays there" death spiral).
+// v0.9.139 rotates in ONE streaming pass instead: the file is
+// append-ordered, so collected_ts is non-decreasing and rows arrive
+// grouped by tier (oldest tier first) and, within a tier, by time bin.
+// Each group is emitted as soon as its key advances, so only the group
+// currently being accumulated is live (a single 5-min/1h bin = a few
+// MB) instead of every kept line. The row set and ts-ordering are
+// identical to the buffered version; if the file is ever NOT
+// ts-ordered, the stream is discarded and rotateCSVTieredBuffered
+// (the original two-pass implementation) re-runs it.
 func rotateCSVTiered(path string, cfg tieredRetentionConfig, maxSizeMB int64) {
 	info, err := os.Stat(path)
 	if err != nil {
 		return
 	}
-	maxSize := maxSizeMB * 1024 * 1024
-	if info.Size() < maxSize {
+	if info.Size() < maxSizeMB*1024*1024 {
 		return // under threshold, no rotation needed
 	}
+	if rotateCSVTieredStream(path, cfg) {
+		return
+	}
+	rotateCSVTieredBuffered(path, cfg)
+}
 
+// rotateGroupKey identifies the set of rows downsampled together: one
+// retention tier + one time bin. For full-resolution tiers the "bin"
+// is the row's own timestamp, which reproduces the buffered version's
+// unique-key-per-row behaviour (last writer still wins for an exact
+// (addr, ts) duplicate).
+type rotateGroupKey struct {
+	tier int
+	bin  int64
+}
+
+// rotateCSVTieredStream writes the rotated file in a single pass,
+// retaining only the group currently being accumulated. Returns true
+// on success (file replaced). Returns false ONLY when the input was
+// not ts-ordered (or a write failed) — the caller then falls back to
+// the buffered path. A missing/empty/unwritable file returns true
+// (there is nothing to fall back to).
+func rotateCSVTieredStream(path string, cfg tieredRetentionConfig) bool {
+	now := time.Now().Unix()
+
+	in, err := os.Open(path)
+	if err != nil {
+		return true // nothing to do
+	}
+	defer in.Close()
+
+	scanner := bufio.NewScanner(in)
+	scanner.Buffer(make([]byte, 0, 64*1024), 8*1024*1024) // 8MB max line
+
+	if !scanner.Scan() {
+		return true // empty file
+	}
+	header := scanner.Text()
+
+	tmpPath := path + ".rotating"
+	out, err := os.Create(tmpPath)
+	if err != nil {
+		return true
+	}
+	writer := bufio.NewWriter(out)
+
+	ok := true
+	writeErr := false
+
+	if header != "" {
+		if _, err := writer.WriteString(header + "\n"); err != nil {
+			writeErr = true
+		}
+	}
+
+	totalRows := 0
+	kept := 0
+	var lastTs int64
+	haveLast := false
+
+	var curKey rotateGroupKey
+	haveKey := false
+	type groupRow struct {
+		ts   int64
+		line string
+	}
+	pending := map[string]groupRow{} // addr -> last row seen in the current group
+
+	flush := func() {
+		if len(pending) == 0 {
+			return
+		}
+		rows := make([]groupRow, 0, len(pending))
+		for _, r := range pending {
+			rows = append(rows, r)
+		}
+		// Within a group, emit in ts order (matches the buffered
+		// version's global sort; ties are unordered there too).
+		sort.Slice(rows, func(i, j int) bool { return rows[i].ts < rows[j].ts })
+		for _, r := range rows {
+			if _, err := writer.WriteString(r.line + "\n"); err != nil {
+				writeErr = true
+				return
+			}
+			kept++
+		}
+		for k := range pending {
+			delete(pending, k)
+		}
+	}
+
+	for scanner.Scan() {
+		line := scanner.Text()
+
+		// Parse collected_ts (col 0) and addr (col 1)
+		fields := strings.SplitN(line, ",", 3)
+		if len(fields) < 2 {
+			continue
+		}
+		ts, err := strconv.ParseInt(fields[0], 10, 64)
+		if err != nil {
+			continue
+		}
+		totalRows++
+
+		// The single-pass merge relies on ts being non-decreasing
+		// across the file (append-ordered CSV). Bail out to the
+		// buffered path if that ever fails.
+		if haveLast && ts < lastTs {
+			ok = false
+			break
+		}
+		lastTs = ts
+		haveLast = true
+
+		addr := fields[1]
+
+		age := now - ts
+		if age < 0 {
+			age = 0 // clock skew guard
+		}
+
+		// Find which tier this row belongs to
+		tierIdx := -1
+		ageDays := age / 86400
+		for i, t := range cfg.tiers {
+			if ageDays < int64(t.maxAgeDays) {
+				tierIdx = i
+				break
+			}
+		}
+		if tierIdx < 0 {
+			continue // older than last tier — drop
+		}
+
+		tier := cfg.tiers[tierIdx]
+		bin := ts
+		if tier.binSeconds != 0 {
+			bin = ts / tier.binSeconds
+		}
+		key := rotateGroupKey{tier: tierIdx, bin: bin}
+
+		if !haveKey || key != curKey {
+			flush()
+			if writeErr {
+				break
+			}
+			curKey = key
+			haveKey = true
+		}
+		pending[addr] = groupRow{ts: ts, line: line}
+	}
+
+	if err := scanner.Err(); err != nil {
+		ok = false
+	}
+	if !ok {
+		writer.Flush()
+		out.Close()
+		os.Remove(tmpPath)
+		return false
+	}
+
+	flush() // final group
+	if writeErr {
+		writer.Flush()
+		out.Close()
+		os.Remove(tmpPath)
+		return false
+	}
+
+	if err := writer.Flush(); err != nil {
+		out.Close()
+		os.Remove(tmpPath)
+		return false
+	}
+	out.Close()
+
+	if err := os.Rename(tmpPath, path); err != nil {
+		os.Stderr.WriteString("csv_rotate: rename failed for " + path + ": " + err.Error() + "\n")
+		os.Remove(tmpPath)
+		return true
+	}
+
+	skipped := totalRows - kept
+	fmt.Fprintf(os.Stderr, "csv_rotate: %s tiered rotation: %d → %d rows (dropped %d), tiers: 7d full / 30d 5min / 90d 1h\n",
+		path, totalRows, kept, skipped)
+	return true
+}
+
+// rotateCSVTieredBuffered is the original two-pass tiered rotation: it
+// buffers every kept line in memory, then sorts by ts and writes. Kept
+// as the correctness fallback for the (unexpected) case where the CSV
+// is not ts-ordered, since the streaming pass can only merge ordered
+// input. Behaviour and log line are identical to the pre-v0.9.139
+// implementation.
+func rotateCSVTieredBuffered(path string, cfg tieredRetentionConfig) {
 	now := time.Now().Unix()
 
 	// Read all rows, classifying each into a tier.

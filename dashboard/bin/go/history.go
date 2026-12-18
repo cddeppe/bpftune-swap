@@ -33,7 +33,6 @@ import (
 	"fmt"
 	"os"
 	"strconv"
-	"strings"
 	"sync"
 	"time"
 )
@@ -100,8 +99,10 @@ func scanSwapCSVEntries() []swapBinEntry {
 	sc.Buffer(make([]byte, 1<<20), 8<<20) // 8MB cap — matches original
 	sc.Scan()                             // skip header
 	var entries []swapBinEntry
+	var fieldBuf []string
 	for sc.Scan() {
-		c := strings.Split(sc.Text(), ",")
+		c := splitFieldsReuse(fieldBuf, sc.Text(), ',')
+		fieldBuf = c
 		if len(c) < 13 {
 			continue
 		}
